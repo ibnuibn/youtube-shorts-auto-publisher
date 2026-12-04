@@ -1,0 +1,303 @@
+import os
+import json
+import re
+import time
+import tempfile
+from pathlib import Path
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from google import genai
+from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseDownload, MediaFileUpload
+
+
+SCOPES = [
+    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/youtube.upload",
+]
+
+MODEL = "gemini-3.8-flash"
+TIMEZONE = ZoneInfo("Asia/Kolkata")
+PUBLISH_HOUR = 18
+STATE_FILE = Path("processed.json")
+
+
+def get_credentials():
+    client_json = json.loads(os.environ["GOOGLE_OAUTH_CLIENT_JSON"])
+    config = client_json.get("installed") or client_json.get("web")
+
+    if not config:
+        raise ValueError("Invalid Google OAuth client JSON.")
+
+    credentials = Credentials(
+        token=None,
+        refresh_token=os.environ["GOOGLE_REFRESH_TOKEN"],
+        token_uri=config["token_uri"],
+        client_id=config["client_id"],
+        client_secret=config["client_secret"],
+        scopes=SCOPES,
+    )
+
+    credentials.refresh(Request())
+    return credentials
+
+
+def load_processed():
+    if not STATE_FILE.exists():
+        return []
+
+    return json.loads(STATE_FILE.read_text())
+
+
+def save_processed(processed):
+    STATE_FILE.write_text(
+        json.dumps(processed, indent=2)
+    )
+
+
+def get_next_video(drive, folder_id, processed):
+    response = drive.files().list(
+        q=f"'{folder_id}' in parents and trashed=false and mimeType contains 'video/'",
+        orderBy="createdTime",
+        pageSize=100,
+        fields="files(id,name,mimeType,createdTime,size)",
+    ).execute()
+
+    videos = response.get("files", [])
+
+    for video in videos:
+        if video["id"] not in processed:
+            return video
+
+    return None
+
+
+def download_video(drive, file_id, filename):
+    request = drive.files().get_media(fileId=file_id)
+
+    with open(filename, "wb") as output:
+        downloader = MediaIoBaseDownload(output, request)
+        done = False
+
+        while not done:
+            _, done = downloader.next_chunk()
+
+    return filename
+
+
+def generate_metadata(client, video_path):
+    uploaded = client.files.upload(file=video_path)
+
+    try:
+        deadline = time.time() + 600
+
+        while not uploaded.state or uploaded.state.name != "ACTIVE":
+            if uploaded.state and uploaded.state.name == "FAILED":
+                raise RuntimeError("Gemini video processing failed.")
+
+            if time.time() > deadline:
+                raise TimeoutError("Gemini video processing timed out.")
+
+            time.sleep(5)
+            uploaded = client.files.get(name=uploaded.name)
+
+        prompt = """
+Analyse this video carefully and create YouTube Shorts metadata.
+
+Requirements:
+- Understand the actual video before writing.
+- Detect the language and subject of the video.
+- Create an engaging, accurate title.
+- Keep the title below 100 characters.
+- Write a concise, relevant description.
+- Add relevant hashtags to the description.
+- Provide up to 15 relevant YouTube tags.
+- Do not invent names, events or facts.
+- Return ONLY valid JSON in this format:
+
+{
+  "title": "Video title",
+  "description": "Description with hashtags",
+  "tags": ["tag1", "tag2"]
+}
+"""
+
+        response = client.models.generate_content(
+            model=MODEL,
+            contents=[uploaded, prompt],
+        )
+
+        raw = response.text.strip()
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+
+        metadata = json.loads(raw)
+
+        title = str(metadata["title"]).strip()
+        description = str(metadata["description"]).strip()
+        tags = metadata.get("tags", [])
+
+        if not title or not description:
+            raise ValueError("Gemini returned empty metadata.")
+
+        return {
+            "title": title[:100],
+            "description": description[:5000],
+            "tags": [str(tag)[:100] for tag in tags[:15]],
+        }
+
+    finally:
+        try:
+            client.files.delete(name=uploaded.name)
+        except Exception:
+            pass
+
+
+def next_publish_time():
+    now = datetime.now(TIMEZONE)
+
+    publish = now.replace(
+        hour=PUBLISH_HOUR,
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+
+    if now >= publish:
+        publish += timedelta(days=1)
+
+    return publish
+
+
+def upload_short(youtube, video_path, metadata):
+    publish_time = next_publish_time()
+
+    body = {
+        "snippet": {
+            "title": metadata["title"],
+            "description": metadata["description"],
+            "tags": metadata["tags"],
+            "categoryId": "22",
+        },
+        "status": {
+            "privacyStatus": "private",
+            "publishAt": publish_time.astimezone(
+                ZoneInfo("UTC")
+            ).isoformat().replace("+00:00", "Z"),
+        },
+    }
+
+    media = MediaFileUpload(
+        video_path,
+        mimetype="video/*",
+        resumable=True,
+    )
+
+    request = youtube.videos().insert(
+        part="snippet,status",
+        body=body,
+        media_body=media,
+    )
+
+    response = None
+
+    while response is None:
+        status, response = request.next_chunk()
+
+        if status:
+            print(
+                f"Upload progress: {int(status.progress() * 100)}%"
+            )
+
+    print("YouTube video ID:", response["id"])
+    print("Scheduled for:", publish_time.isoformat())
+
+    return response["id"]
+
+
+def main():
+    required = [
+        "GOOGLE_OAUTH_CLIENT_JSON",
+        "GOOGLE_REFRESH_TOKEN",
+        "GOOGLE_DRIVE_FOLDER_ID",
+        "GEMINI_API_KEY",
+    ]
+
+    for name in required:
+        if not os.environ.get(name):
+            raise ValueError(f"Missing GitHub secret: {name}")
+
+    credentials = get_credentials()
+
+    drive = build(
+        "drive", "v3",
+        credentials=credentials,
+        cache_discovery=False,
+    )
+
+    youtube = build(
+        "youtube", "v3",
+        credentials=credentials,
+        cache_discovery=False,
+    )
+
+    gemini = genai.Client(
+        api_key=os.environ["GEMINI_API_KEY"]
+    )
+
+    processed = load_processed()
+
+    video = get_next_video(
+        drive,
+        os.environ["GOOGLE_DRIVE_FOLDER_ID"],
+        processed,
+    )
+
+    if not video:
+        print("No unprocessed videos found in Drive.")
+        return
+
+    print("Selected video:", video["name"])
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        video_path = os.path.join(
+            temp_dir,
+            video["name"],
+        )
+
+        download_video(
+            drive,
+            video["id"],
+            video_path,
+        )
+
+        metadata = generate_metadata(
+            gemini,
+            video_path,
+        )
+
+        print("\nGenerated metadata:")
+        print(json.dumps(metadata, indent=2))
+
+        if os.environ.get("DRY_RUN", "true").lower() == "true":
+            print("\nDRY RUN: No YouTube upload performed.")
+            return
+
+        youtube_id = upload_short(
+            youtube,
+            video_path,
+            metadata,
+        )
+
+        processed.append(video["id"])
+        save_processed(processed)
+
+        print("\nSUCCESS!")
+        print("Uploaded and scheduled:", youtube_id)
+
+
+if __name__ == "__main__":
+    main()
