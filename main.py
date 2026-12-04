@@ -1,3 +1,4 @@
+
 import os
 import json
 import re
@@ -125,10 +126,51 @@ Requirements:
 }
 """
 
-        response = client.models.generate_content(
-            model=MODEL,
-            contents=[uploaded, prompt],
-        )
+        # Retry temporary Gemini API failures
+        response = None
+
+        for attempt in range(5):
+            try:
+                response = client.models.generate_content(
+                    model=MODEL,
+                    contents=[uploaded, prompt],
+                )
+                break
+
+            except Exception as exc:
+                status = (
+                    getattr(exc, "code", None)
+                    or getattr(exc, "status_code", None)
+                )
+
+                error_text = str(exc).upper()
+
+                temporary_error = (
+                    status in (408, 429, 500, 502, 503, 504)
+                    or any(code in error_text for code in (
+                        "429", "500", "502", "503", "504",
+                        "RESOURCE_EXHAUSTED",
+                        "UNAVAILABLE",
+                        "INTERNAL",
+                        "DEADLINE_EXCEEDED",
+                    ))
+                )
+
+                if not temporary_error or attempt == 4:
+                    raise
+
+                delay = min(60, 5 * (2 ** attempt))
+
+                print(
+                    f"Gemini temporary error "
+                    f"(attempt {attempt + 1}/5). "
+                    f"Retrying in {delay} seconds..."
+                )
+
+                time.sleep(delay)
+
+        if response is None or not response.text:
+            raise ValueError("Gemini returned an empty response.")
 
         raw = response.text.strip()
         raw = re.sub(r"^```(?:json)?\s*", "", raw)
@@ -142,6 +184,9 @@ Requirements:
 
         if not title or not description:
             raise ValueError("Gemini returned empty metadata.")
+
+        if not isinstance(tags, list):
+            raise ValueError("Gemini tags must be a list.")
 
         return {
             "title": title[:100],
